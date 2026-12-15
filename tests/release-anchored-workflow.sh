@@ -147,6 +147,13 @@ if [ "\$1" = "api" ]; then
           '{workflow_runs: [{conclusion: \$c, event: \$e, head_repository: {full_name: \$r}, html_url: "https://github.invalid/run/1"}]}')
       fi
       ;;
+    *releases\?per_page=100\&page=1)
+      body=\${STUB_RELEASES-'[{"tag_name":"v2020.1.1","draft":false,"prerelease":false}]'}
+      ;;
+    *releases\?per_page=100\&page=2)
+      echo "release page unavailable" >&2
+      exit 1
+      ;;
     *commits/*/pulls)
       body=\${STUB_COMMIT_PULLS:-'[]'}
       ;;
@@ -581,6 +588,38 @@ assert_file_contains "$WORK_DIR/expected_prs.txt" "7"
 assert_file_not_contains "$WORK_DIR/expected_prs.txt" "8"
 pass "skipped PRs are excluded from the expected set, releasable work is kept"
 
+# A draft can already have an annotated tag between the baseline and tip.
+"$REAL_GIT" -C "$WORK_DIR" tag -a v2020.1.11 -m draft
+"$REAL_GIT" -C "$WORK_DIR" commit -q --allow-empty -m third
+HEAD_SHA=$("$REAL_GIT" -C "$WORK_DIR" rev-parse HEAD)
+out=$(new_github_output)
+releases='[
+  {"tag_name":"v2020.1.11","draft":true,"prerelease":false},
+  {"tag_name":"v2020.1.12","draft":false,"prerelease":true},
+  {"tag_name":"other-3","draft":false,"prerelease":false},
+  {"tag_name":"v2020.1.2","draft":false,"prerelease":false},
+  {"tag_name":"v2020.1.10","draft":false,"prerelease":false}
+]'
+"$REAL_GIT" -C "$WORK_DIR" tag v2020.1.10 HEAD~2
+run_step_ok "$STEPS_DIR/range.sh" "$TMP_ROOT/range-draft.log" \
+  "GITHUB_OUTPUT=$out" "GITHUB_STEP_SUMMARY=$summary" \
+  "REPO=acme/app" "SHA=$HEAD_SHA" "TAG_PREFIX=v" "MAX_COMMITS=300" \
+  "STUB_RELEASES=$releases" 'STUB_COMMIT_PULLS=[{"number":7,"title":"Feature","labels":[]}]'
+assert_file_contains "$out" "prev_tag=v2020.1.10"
+assert_file_contains "$out" "commit_count=2"
+pass "the highest published version bounds the range even with a newer draft tag"
+
+# A partial response must never turn into a shorter range.
+full_page=$("$REAL_JQ" -cn '[range(100) | {tag_name:"v2020.1.1",draft:false,prerelease:false}]')
+if run_step "$STEPS_DIR/range.sh" "$TMP_ROOT/range-api.log" \
+  "GITHUB_OUTPUT=$out" "GITHUB_STEP_SUMMARY=$summary" \
+  "REPO=acme/app" "SHA=$HEAD_SHA" "TAG_PREFIX=v" "MAX_COMMITS=300" \
+  "STUB_RELEASES=$full_page"; then
+  fail "range should refuse an incomplete release listing"
+fi
+assert_file_contains "$TMP_ROOT/range-api.log" "release page unavailable"
+pass "failure fetching a later release page stops the range calculation"
+
 # The baseline case: the only release tag in the repository sits on the commit
 # being released. Production has not moved, so this is a no-op — not a walk of
 # the entire history.
@@ -594,6 +633,7 @@ out=$(new_github_output)
 run_step_ok "$STEPS_DIR/range.sh" "$TMP_ROOT/range-baseline.log" \
   "GITHUB_OUTPUT=$out" "GITHUB_STEP_SUMMARY=$summary" \
   "REPO=acme/app" "SHA=$BASELINE_SHA" "TAG_PREFIX=v" "MAX_COMMITS=300" \
+  'STUB_RELEASES=[{"tag_name":"v0.0.0","draft":false,"prerelease":false}]' \
   "STUB_COMMIT_PULLS=[]"
 assert_file_contains "$out" "skip=true"
 assert_file_contains "$TMP_ROOT/range-baseline.log" "already marks"
@@ -711,6 +751,21 @@ run_step_ok "$STEPS_DIR/verify.sh" "$TMP_ROOT/verify-issue-ref.log" \
 assert_file_contains "$TMP_ROOT/verify-issue-ref.log" "Verified"
 pass "an issue reference in a title is not mistaken for a pull request"
 
+printf '968\n' > "$WORK_DIR/expected_prs.txt"
+run_step_ok "$STEPS_DIR/verify.sh" "$TMP_ROOT/verify-parentheses.log" \
+  "BODY=- Add a feature (#967) (#968)"
+assert_file_contains "$TMP_ROOT/verify-parentheses.log" "Verified"
+pass "a parenthesized issue in the title does not add a PR"
+
+if run_step "$STEPS_DIR/verify.sh" "$TMP_ROOT/verify-extra.log" \
+  "GITHUB_STEP_SUMMARY=$summary" \
+  "BODY=- Add a feature (#968)
+- Earlier feature (#900)"; then
+  fail "verify should refuse a PR outside the range"
+fi
+assert_file_contains "$TMP_ROOT/verify-extra.log" "+900"
+pass "an extra rendered PR fails verification"
+
 printf '7\n8\n' > "$WORK_DIR/expected_prs.txt"
 if run_step "$STEPS_DIR/verify.sh" "$TMP_ROOT/verify-short.log" \
   "GITHUB_STEP_SUMMARY=$TMP_ROOT/summary2.md" \
@@ -719,6 +774,14 @@ if run_step "$STEPS_DIR/verify.sh" "$TMP_ROOT/verify-short.log" \
 fi
 assert_file_contains "$TMP_ROOT/verify-short.log" "do not match the commit range"
 pass "a truncated PR set fails the run instead of shipping short notes"
+
+if run_step "$STEPS_DIR/verify.sh" "$TMP_ROOT/verify-hidden.log" \
+  "GITHUB_STEP_SUMMARY=$summary" \
+  "BODY=- Add a thing (#8) (#7)"; then
+  fail "a title reference should not satisfy a missing PR"
+fi
+assert_file_contains "$TMP_ROOT/verify-hidden.log" "-8"
+pass "a reference in another title cannot hide a missing PR"
 
 # ------------------------------------------------------------- release ------
 

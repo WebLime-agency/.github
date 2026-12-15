@@ -407,25 +407,41 @@ jobs:
           set -euo pipefail
           export PATH=/usr/bin:/bin
 
-          # `${SHA}^` excludes a tag on the SHA itself, so that re-running
-          # against an already-released commit still finds the release before it.
-          PREV_TAG=$(${GIT_SAFE} describe --tags --abbrev=0 --match "${TAG_PREFIX}[0-9]*" "${SHA}^" 2>/dev/null || true)
-          TAG_AT_SHA=$(${GIT_SAFE} tag --points-at "${SHA}" --list "${TAG_PREFIX}[0-9]*" | head -n 1)
+          # Mirror release-drafter's first 1,000 releases and the shared
+          # config's stable, prefix-matched version ordering. A draft can
+          # already have a git tag. The "latest" badge can also be unset.
+          published_tags() {
+            local page releases count
+            for page in {1..10}; do
+              releases=$("${GH_BIN}" api "repos/${REPO}/releases?per_page=100&page=${page}") || return 1
+              count=$("${JQ_BIN}" -e 'if type == "array" then length else error("Expected releases") end' <<< "${releases}") || return 1
+              "${JQ_BIN}" -c --arg prefix "${TAG_PREFIX}" '
+                .[] | select(.draft == false and .prerelease == false)
+                | .tag_name | select(startswith($prefix))
+              ' <<< "${releases}" || return 1
+              if [ "${count}" -lt 100 ]; then
+                break
+              fi
+            done
+          }
 
-          # The consequence of that `^`: a commit carrying the only release tag
-          # in the repository — the baseline, right after it is created — looks
-          # identical to a repository with no releases at all, and we would walk
-          # the entire history instead of reporting that production has not
-          # moved.
-          if [ -z "${PREV_TAG}" ] && [ -n "${TAG_AT_SHA}" ]; then
-            echo "::notice title=Nothing to release::${TAG_AT_SHA} already marks ${SHA} and there is no earlier release tag. Production has not moved since. No tag and no release created."
-            echo "- **Result:** nothing to release; ${TAG_AT_SHA} already marks this commit." >> "${GITHUB_STEP_SUMMARY}"
-            echo "skip=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
+          # Compare numeric components including the same-day suffix.
+          # Refuse unknown version formats instead of guessing an anchor.
+          PREV_TAG=$(published_tags | "${JQ_BIN}" -sr --arg prefix "${TAG_PREFIX}" '
+            max_by(ltrimstr($prefix)
+              | if test("^[0-9]+([.][0-9]+){0,3}$") then
+                  (split(".") | map(tonumber)) + [0,0,0] | .[:4]
+                else error("Unsupported published release version") end) // ""
+          ')
           if [ -n "${PREV_TAG}" ]; then
-            RANGE="${PREV_TAG}..${SHA}"
+            PREV_SHA=$(${GIT_SAFE} rev-parse --verify "refs/tags/${PREV_TAG}^{commit}")
+            if [ "${PREV_SHA}" = "${SHA}" ]; then
+              echo "::notice title=Nothing to release::${PREV_TAG} already marks ${SHA}."
+              echo "- **Result:** nothing to release; ${PREV_TAG} already marks this commit." >> "${GITHUB_STEP_SUMMARY}"
+              echo "skip=true" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            RANGE="${PREV_SHA}..${SHA}"
           else
             RANGE="${SHA}"
             echo "::warning title=No previous release tag::Walking the full history. Expect this only before the baseline release exists."
@@ -498,8 +514,7 @@ jobs:
           export PATH=/usr/bin:/bin
 
           # Only the name is resolved here. The tag itself is created after the
-          # notes are verified: a tag left behind by a failed run would become
-          # the next run's range start, and its commits would never get notes.
+          # notes are verified to avoid leaving a tag after a failed check.
 
           # Re-running against an already-tagged SHA reuses its tag, which is
           # what makes the whole workflow idempotent.
@@ -577,11 +592,10 @@ jobs:
           # short release is worse than a failed one, so compare its output
           # against the set we computed ourselves.
           #
-          # Match only release-drafter's own reference format from the shared
-          # change-template, `- $TITLE (#$NUMBER)`. Matching any `#N` would
-          # count an issue reference inside a PR title, such as "Fix #123", and
-          # report a mismatch that is not one.
-          grep -oE '\(#[0-9]+\)' notes_body.md | grep -oE '[0-9]+' | sort -n -u > notes_prs.txt || true
+          # The shared change-template appends " (#$NUMBER)" after the
+          # title. Earlier references belong to the title and must neither
+          # add an issue nor supply a missing PR's number.
+          sed -nE 's/^.*\(#([0-9]+)\)[[:space:]]*$/\1/p' notes_body.md | sort -n -u > notes_prs.txt
 
           if ! diff -u expected_prs.txt notes_prs.txt > prs.diff; then
             echo "::error title=Release notes do not match the commit range::release-drafter rendered a different set of pull requests than the range contains. Expected minus rendered shown below."

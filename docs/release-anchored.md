@@ -177,12 +177,16 @@ Each release carries a `release.json` asset holding **only** the four customer-f
 
 Tags are annotated, unpadded CalVer (`v2026.9.24`), created through the API, and **never moved** — including after a rollback, because the tag records what was actually live.
 
+The range starts after the highest published numeric version with the configured prefix among the first 1,000 releases returned by GitHub. Drafts, prereleases and standalone tags do not advance it. If that release already points at the deployment, the run has nothing to release. A matching stable release with a nonnumeric version stops the run.
+
+Keep the generator’s tag prefix and release filters aligned with these settings. Each change must end with `(#$NUMBER)` so the coverage check can distinguish the PR from references in its title.
+
 ---
 
 ## First release
 
 1. Create the labels, and backfill them onto PRs merged since your chosen baseline.
-2. Tag the current production tip `v0.0.0`, annotated, and **publish** a release on it with `latest: false`. Release Drafter needs a *published* previous release to bound the range. Use a semver-coercible tag.
+2. Tag the current production tip `v0.0.0`, annotated, and **publish** a release on it with `latest: false`. Release Drafter needs a *published* previous release to bound the range. Use a numeric version after the configured prefix.
 3. Dispatch with `mode: dry-run`. Read the job summary: gate verdict, range, PR set, rendered body, `release.json`.
 4. Review as a human — is any security line exploitable? Does anything internal read as customer-facing?
 5. Dispatch with `mode: draft`, confirm the tag lands on the expected SHA.
