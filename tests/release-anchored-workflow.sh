@@ -179,6 +179,9 @@ fi
 
 if [ "\$1" = "release" ]; then
   echo "\$*" >> "\${GH_RELEASE_LOG:-/dev/null}"
+  if [ "\$2" = "upload" ]; then
+    exit "\${GH_UPLOAD_EXIT:-0}"
+  fi
   if [ "\$2" = "view" ]; then
     exit "\${GH_RELEASE_VIEW_EXIT:-1}"
   fi
@@ -609,6 +612,78 @@ assert_file_contains "$out" "prev_tag=v2020.1.10"
 assert_file_contains "$out" "commit_count=2"
 pass "the highest published version bounds the range even with a newer draft tag"
 
+range_env=("GITHUB_STEP_SUMMARY=$summary" "REPO=acme/app" "SHA=$HEAD_SHA" "TAG_PREFIX=v" "MAX_COMMITS=300" "MODE=publish")
+reject_listing() {
+  local listing=$1 reason=$2
+  if run_step "$STEPS_DIR/range.sh" "$TMP_ROOT/reject.log" "${range_env[@]}" \
+    "GITHUB_OUTPUT=$(new_github_output)" "STUB_RELEASES=$listing"; then
+    fail "accepted invalid listing: $listing"
+  fi
+  assert_file_contains "$TMP_ROOT/reject.log" "$reason"
+  pass "range rejects $listing"
+}
+
+reject_listing '[{"tag_name":"v9","prerelease":false}]' 'boolean draft and prerelease'
+reject_listing '[{"tag_name":"v9","draft":false}]' 'boolean draft and prerelease'
+reject_listing '[{"tag_name":"v9","draft":"false","prerelease":true}]' 'boolean draft and prerelease'
+reject_listing '[{"tag_name":"v9","draft":true,"prerelease":0}]' 'boolean draft and prerelease'
+"$REAL_GIT" -C "$WORK_DIR" tag v02020.01.010.0 HEAD
+ties='[{"tag_name":"v2020.1.10","draft":false,"prerelease":false},{"tag_name":"v02020.01.010.0","draft":false,"prerelease":false}]'
+reject_listing "$ties" 'Ambiguous published release version'
+reject_listing "$("$REAL_JQ" -c reverse <<< "$ties")" 'Ambiguous published release version'
+
+"$REAL_GIT" -C "$WORK_DIR" tag v2020.1.13 HEAD
+# shellcheck disable=SC2016  # jq variable
+published=$("$REAL_JQ" -cn --arg sha "$HEAD_SHA" '[
+  {tag_name:"v2020.1.10",draft:false,prerelease:false},
+  {tag_name:"v2020.1.13",draft:false,prerelease:false,assets:[],published_at:"2026-09-24T01:02:03Z",
+   body:("Production deploy of `"+$sha+"`.\n\n- Feature (#7)\n\n**Full changelog:** https://github.com/acme/app/compare/v2020.1.10...v2020.1.13\n")}
+]')
+tip_range() {
+  out=$(new_github_output)
+  run_step_ok "$STEPS_DIR/range.sh" "$TMP_ROOT/tip.log" "${range_env[@]}" \
+    "GITHUB_OUTPUT=$out" "STUB_RELEASES=$1" "MODE=${2:-publish}" \
+    'STUB_COMMIT_PULLS=[{"number":7,"title":"Feature","labels":[{"name":"release/new"}]}]'
+}
+
+tip_range "$("$REAL_JQ" -c '.[1].assets=[{name:"release.json",state:"uploaded"}]' <<< "$published")"
+assert_file_contains "$out" 'skip=true'
+assert_file_not_contains "$out" 'repair_tag='
+pass "a completed upload keeps the published tip a no-op"
+
+tip_range "$published" dry-run
+assert_file_contains "$out" 'skip=true'
+pass "dry-run never repairs a published release"
+
+tip_range "$published"
+assert_file_contains "$out" 'repair_tag=v2020.1.13'
+assert_file_contains "$out" 'prev_tag=v2020.1.10'
+assert_file_contains "$out" 'skip=false'
+run_step_ok "$STEPS_DIR/verify.sh" "$TMP_ROOT/repair-verify.log" "REPAIR_TAG=v2020.1.13" "BODY="
+repair_env=("GITHUB_STEP_SUMMARY=$summary" "GH_RELEASE_LOG=$TMP_ROOT/repair.calls" "SHA=$HEAD_SHA"
+  "REPO=acme/app" "MODE=publish" "TAG=" "PREV_TAG=v2020.1.10" "REPAIR_TAG=v2020.1.13" "DEPLOY_SUMMARY=" "BODY=")
+run_step_ok "$STEPS_DIR/release.sh" "$TMP_ROOT/repair.log" "${repair_env[@]}"
+[[ $(cat "$TMP_ROOT/repair.calls") == 'release upload v2020.1.13 release.json' ]] || fail "repair must only upload the missing asset"
+# shellcheck disable=SC2016  # jq variable
+"$REAL_JQ" -e --arg sha "$HEAD_SHA" '.sha==$sha and .tag=="v2020.1.13" and .categories.new[0].pr==7 and .deployed_at=="2026-09-24T01:02:03Z"' "$WORK_DIR/release.json" >/dev/null || fail "incorrect repaired payload"
+pass "rerun repairs a missing asset without republishing or clobbering"
+
+if run_step "$STEPS_DIR/release.sh" "$TMP_ROOT/upload.log" "${repair_env[@]}" "GH_UPLOAD_EXIT=1"; then
+  fail "repair ignored an upload failure"
+fi
+assert_file_contains "$TMP_ROOT/upload.log" "Failed to upload release.json"
+pass "a failed repair upload stops the run with a diagnostic"
+
+tip_range "$("$REAL_JQ" -c '.[1].body |= sub("#7"; "#8")' <<< "$published")"
+if run_step "$STEPS_DIR/verify.sh" "$TMP_ROOT/repair-mismatch.log" "REPAIR_TAG=v2020.1.13" "BODY=" "GITHUB_STEP_SUMMARY=$summary"; then
+  fail "repair accepted notes covering different PRs"
+fi
+assert_file_contains "$TMP_ROOT/repair-mismatch.log" "Release notes do not match"
+pass "repair stops when published notes disagree with the reconstructed range"
+
+reject_listing "$("$REAL_JQ" -c 'del(.[1].assets)' <<< "$published")" 'Invalid release assets'
+reject_listing "$("$REAL_JQ" -c '.[1].body += "changed"' <<< "$published")" 'Unexpected release changelog'
+
 # A partial response must never turn into a shorter range.
 full_page=$("$REAL_JQ" -cn '[range(100) | {tag_name:"v2020.1.1",draft:false,prerelease:false}]')
 if run_step "$STEPS_DIR/range.sh" "$TMP_ROOT/range-api.log" \
@@ -633,7 +708,7 @@ out=$(new_github_output)
 run_step_ok "$STEPS_DIR/range.sh" "$TMP_ROOT/range-baseline.log" \
   "GITHUB_OUTPUT=$out" "GITHUB_STEP_SUMMARY=$summary" \
   "REPO=acme/app" "SHA=$BASELINE_SHA" "TAG_PREFIX=v" "MAX_COMMITS=300" \
-  'STUB_RELEASES=[{"tag_name":"v0.0.0","draft":false,"prerelease":false}]' \
+  "MODE=publish" 'STUB_RELEASES=[{"tag_name":"v0.0.0","draft":false,"prerelease":false}]' \
   "STUB_COMMIT_PULLS=[]"
 assert_file_contains "$out" "skip=true"
 assert_file_contains "$TMP_ROOT/range-baseline.log" "already marks"
