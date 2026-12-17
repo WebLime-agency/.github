@@ -28,10 +28,36 @@ CI. Totals are printed and added to the job summary, so skips remain visible.
 | `release-anchored-reusable.yml` | Production-anchored GitHub Releases — **[docs](docs/release-anchored.md)** |
 | `claude-review-reusable.yml` | Claude PR review |
 | `claude-mention-reusable.yml` | `@claude` mention handling |
-| `codex-review-reusable.yml` | `@codex review` handling |
+| `codex-review-reusable.yml` | CLI review disabled. Native cloud review is the review of record. |
 | `vercel-production-reusable.yml` | Vercel production deploy |
 | `vercel-preview-build-reusable.yml` | Vercel preview build |
 | `vercel-preview-deploy-reusable.yml` | Notify-only shim to the preview broker. Success confirms pointer delivery, not a deployed preview. The broker owns deployment and sticky comments; its live operational state is not verified here. |
+
+### Disabled CLI review
+
+Callers at `@main` still trigger on every new issue or PR comment. Some
+callers also restrict delegation by author association. Even a trusted
+`@codex review` request skips the only job. GitHub [evaluates the job
+condition before runner assignment](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts).
+The literal false condition means zero runner minutes. The runner label
+and shell no-op only satisfy workflow syntax. The contract still requires
+`CODEX_AUTH` with no inputs or outputs. No step reads the secret.
+
+The caller still supplies the `review /` prefix and may appear green.
+The job name says `CLI review disabled (skipped, no review performed)`.
+GitHub [accepts skipped jobs for required checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
+This check cannot enforce or prove review. Verify native cloud review on
+the relevant PR commit independently.
+
+Any rule requiring the old `review / review` context would wait indefinitely
+for a missing check. The pre-change inventory found no such requirement on
+49 bases across 39 callers. It covered default, main, protected, common
+integration and open PR base branches. Other unprotected branches, hidden
+policies and external automation remain unverified.
+
+To roll back, revert the single disablement commit through a reviewed PR.
+Once merged, new `@main` runs resume the previous behavior, including review
+execution and write access where permitted by the caller.
 
 ## Composite actions
 
