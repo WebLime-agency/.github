@@ -177,12 +177,22 @@ Each release carries a `release.json` asset holding **only** the four customer-f
 
 Tags are annotated, unpadded CalVer (`v2026.9.24`), created through the API, and **never moved** — including after a rollback, because the tag records what was actually live.
 
+The range starts after the highest published numeric version with the configured prefix among the first 1,000 releases returned by GitHub. Drafts, prereleases and standalone tags do not advance it. Each record must have boolean `draft` and `prerelease` flags. A matching stable release with a nonnumeric version stops the run. Numeric comparison ignores leading zeros and treats omitted components as zero. If multiple releases share the highest version (for example, `v1.0` and `v01.0.0`), the workflow stops in either listing order, even on the same commit. This rule also applies when selecting the previous version for repair.
+
+### Recover a missing asset
+
+If publication succeeded but the upload failed, rerun in `publish` mode with the same deployed SHA while it is still the latest released tip. The workflow reads the assets from the release listing. A completed upload, a manual baseline without the workflow header, or a run in another mode keeps the usual “nothing to release” result.
+
+For a missing `release.json`, the workflow checks the production SHA and changelog link, rebuilds the original range using current PR titles and labels, and checks the PR numbers against the published notes. It uses the publication timestamp for `deployed_at`. It only uploads the missing file, without overwriting an existing asset, generating new notes, editing the release or creating a tag. An ambiguous range, incomplete same-name asset, PR mismatch or upload failure stops the run. Check for changed PR labels or titles before retrying.
+
+Keep the generator’s tag prefix and release filters aligned with these settings. Each change must end with `(#$NUMBER)` so the coverage check can distinguish the PR from references in its title.
+
 ---
 
 ## First release
 
 1. Create the labels, and backfill them onto PRs merged since your chosen baseline.
-2. Tag the current production tip `v0.0.0`, annotated, and **publish** a release on it with `latest: false`. Release Drafter needs a *published* previous release to bound the range. Use a semver-coercible tag.
+2. Tag the current production tip `v0.0.0`, annotated, and **publish** a release on it with `latest: false`. Release Drafter needs a *published* previous release to bound the range. Use a numeric version after the configured prefix.
 3. Dispatch with `mode: dry-run`. Read the job summary: gate verdict, range, PR set, rendered body, `release.json`.
 4. Review as a human — is any security line exploitable? Does anything internal read as customer-facing?
 5. Dispatch with `mode: draft`, confirm the tag lands on the expected SHA.

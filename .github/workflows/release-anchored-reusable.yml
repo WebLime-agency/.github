@@ -402,30 +402,91 @@ jobs:
           REPO: ${{ github.repository }}
           SHA: ${{ steps.gate.outputs.sha }}
           TAG_PREFIX: ${{ inputs.tag_prefix }}
+          MODE: ${{ inputs.mode }}
           MAX_COMMITS: ${{ inputs.max_commits }}
         run: |
           set -euo pipefail
           export PATH=/usr/bin:/bin
 
-          # `${SHA}^` excludes a tag on the SHA itself, so that re-running
-          # against an already-released commit still finds the release before it.
-          PREV_TAG=$(${GIT_SAFE} describe --tags --abbrev=0 --match "${TAG_PREFIX}[0-9]*" "${SHA}^" 2>/dev/null || true)
-          TAG_AT_SHA=$(${GIT_SAFE} tag --points-at "${SHA}" --list "${TAG_PREFIX}[0-9]*" | head -n 1)
+          # Mirror release-drafter's first 1,000 releases and the shared
+          # config's stable, prefix-matched version ordering. A draft can
+          # already have a git tag. The "latest" badge can also be unset.
+          published_releases() {
+            local page releases count
+            for page in {1..10}; do
+              releases=$("${GH_BIN}" api "repos/${REPO}/releases?per_page=100&page=${page}") || return 1
+              count=$("${JQ_BIN}" -e 'if type == "array" then length else error("Expected releases") end' <<< "${releases}") || return 1
+              "${JQ_BIN}" -c --arg prefix "${TAG_PREFIX}" '
+                .[] | if (.draft | type) != "boolean" or (.prerelease | type) != "boolean"
+                      then error("Expected boolean draft and prerelease flags") else . end
+                | select(.draft == false and .prerelease == false)
+                | select(.tag_name | startswith($prefix))
+                | {tag_name, assets, body, published_at}
+              ' <<< "${releases}" || return 1
+              if [ "${count}" -lt 100 ]; then
+                break
+              fi
+            done
+          }
 
-          # The consequence of that `^`: a commit carrying the only release tag
-          # in the repository — the baseline, right after it is created — looks
-          # identical to a repository with no releases at all, and we would walk
-          # the entire history instead of reporting that production has not
-          # moved.
-          if [ -z "${PREV_TAG}" ] && [ -n "${TAG_AT_SHA}" ]; then
-            echo "::notice title=Nothing to release::${TAG_AT_SHA} already marks ${SHA} and there is no earlier release tag. Production has not moved since. No tag and no release created."
-            echo "- **Result:** nothing to release; ${TAG_AT_SHA} already marks this commit." >> "${GITHUB_STEP_SUMMARY}"
-            echo "skip=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
+          # Keep the release metadata from the same paginated response.
+          # Equal numeric maxima cannot safely identify a unique release.
+          published_releases | "${JQ_BIN}" -s --arg prefix "${TAG_PREFIX}" '
+            group_by(.tag_name | ltrimstr($prefix)
+              | if test("^[0-9]+([.][0-9]+){0,3}$") then
+                  (split(".") | map(tonumber)) + [0,0,0] | .[:4]
+                else error("Unsupported published release version") end)
+            | reverse | .[:2]
+          ' > release_versions.json
+          anchor_tag() {
+            "${JQ_BIN}" -r --argjson index "$1" '
+              .[$index] | if length > 1 then error("Ambiguous published release version")
+              else .[0].tag_name // "" end
+            ' release_versions.json
+          }
 
+          REPAIR_TAG=""
+          PREV_TAG=$(anchor_tag 0)
           if [ -n "${PREV_TAG}" ]; then
-            RANGE="${PREV_TAG}..${SHA}"
+            PREV_SHA=$(${GIT_SAFE} rev-parse --verify "refs/tags/${PREV_TAG}^{commit}")
+            if [ "${PREV_SHA}" = "${SHA}" ]; then
+              # Manual baselines have no workflow header or expected asset.
+              REPAIR=false
+              if [ "${MODE}" = publish ]; then
+                REPAIR=$("${JQ_BIN}" -r --arg sha "${SHA}" '
+                  .[0][0]
+                  | if ((.body // "") | startswith("Production deploy of ")) == false then false
+                    elif (.assets | type) != "array" or any(.assets[]; (.name | type) != "string")
+                      then error("Invalid release assets")
+                    elif any(.assets[]; .name == "release.json" and .state == "uploaded") then false
+                    elif any(.assets[]; .name == "release.json") then error("Incomplete release.json asset")
+                    elif (.body | startswith("Production deploy of `" + $sha + "`.")) then true
+                    else error("Unexpected release SHA") end
+                ' release_versions.json)
+              fi
+              if [ "${REPAIR}" = false ]; then
+                echo "::notice title=Nothing to release::${PREV_TAG} already marks ${SHA}."
+                echo "- **Result:** nothing to release; ${PREV_TAG} already marks this commit." >> "${GITHUB_STEP_SUMMARY}"
+                echo "skip=true" >> "${GITHUB_OUTPUT}"
+                exit 0
+              fi
+
+              REPAIR_TAG=${PREV_TAG}
+              PREV_TAG=$(anchor_tag 1)
+              COMPARE="https://github.com/${REPO}/commits/${REPAIR_TAG}"
+              if [ -n "${PREV_TAG}" ]; then
+                PREV_SHA=$(${GIT_SAFE} rev-parse --verify "refs/tags/${PREV_TAG}^{commit}")
+                COMPARE="https://github.com/${REPO}/compare/${PREV_TAG}...${REPAIR_TAG}"
+              fi
+              "${JQ_BIN}" -r --arg url "${COMPARE}" '
+                .[0][0].body | sub("[\\r\\n]+$"; "")
+                | if endswith("\n**Full changelog:** " + $url) then .
+                  else error("Unexpected release changelog") end
+              ' release_versions.json > notes_body.md
+            fi
+          fi
+          if [ -n "${PREV_TAG}" ]; then
+            RANGE="${PREV_SHA}..${SHA}"
           else
             RANGE="${SHA}"
             echo "::warning title=No previous release tag::Walking the full history. Expect this only before the baseline release exists."
@@ -474,6 +535,10 @@ jobs:
           # produces no tag and no release. The next deploy's range starts from
           # the previous release tag, so nothing is lost.
           if [ "${RELEASABLE}" -eq 0 ]; then
+            if [ -n "${REPAIR_TAG}" ]; then
+              echo "::error::Cannot repair release.json without releasable PRs."
+              exit 1
+            fi
             echo "::notice title=Nothing to release::No customer-visible changes in ${RANGE}. No tag and no release created."
             echo "- **Result:** nothing to release." >> "${GITHUB_STEP_SUMMARY}"
             echo "skip=true" >> "${GITHUB_OUTPUT}"
@@ -482,13 +547,14 @@ jobs:
 
           {
             echo "skip=false"
+            echo "repair_tag=${REPAIR_TAG}"
             echo "prev_tag=${PREV_TAG}"
             echo "commit_count=${COMMIT_COUNT}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Resolve the release tag
         id: tag
-        if: steps.gate.outputs.skip != 'true' && steps.range.outputs.skip != 'true'
+        if: steps.gate.outputs.skip != 'true' && steps.range.outputs.skip != 'true' && steps.range.outputs.repair_tag == ''
         working-directory: ${{ env.CHECKOUT_DIR }}
         env:
           SHA: ${{ steps.gate.outputs.sha }}
@@ -498,8 +564,7 @@ jobs:
           export PATH=/usr/bin:/bin
 
           # Only the name is resolved here. The tag itself is created after the
-          # notes are verified: a tag left behind by a failed run would become
-          # the next run's range start, and its commits would never get notes.
+          # notes are verified to avoid leaving a tag after a failed check.
 
           # Re-running against an already-tagged SHA reuses its tag, which is
           # what makes the whole workflow idempotent.
@@ -546,7 +611,7 @@ jobs:
 
       - name: Generate release notes
         id: notes
-        if: steps.gate.outputs.skip != 'true' && steps.range.outputs.skip != 'true'
+        if: steps.gate.outputs.skip != 'true' && steps.range.outputs.skip != 'true' && steps.range.outputs.repair_tag == ''
         # Pinned to v7.7.0. `uses:` cannot take an expression, so this ref is
         # literal by necessity; bump it deliberately.
         uses: release-drafter/release-drafter@34d80673e067bdc0c24568d3af899c216adcfaa9
@@ -565,23 +630,25 @@ jobs:
         if: steps.gate.outputs.skip != 'true' && steps.range.outputs.skip != 'true'
         working-directory: ${{ env.CHECKOUT_DIR }}
         env:
+          REPAIR_TAG: ${{ steps.range.outputs.repair_tag }}
           BODY: ${{ steps.notes.outputs.body }}
         run: |
           set -euo pipefail
           export PATH=/usr/bin:/bin
 
-          printf '%s\n' "${BODY}" > notes_body.md
+          if [ -z "${REPAIR_TAG:-}" ]; then
+            printf '%s\n' "${BODY}" > notes_body.md
+          fi
 
           # release-drafter's history-limit (15 pages) and pull-request-limit
           # (5 associated PRs per commit) can truncate a long range silently. A
           # short release is worse than a failed one, so compare its output
           # against the set we computed ourselves.
           #
-          # Match only release-drafter's own reference format from the shared
-          # change-template, `- $TITLE (#$NUMBER)`. Matching any `#N` would
-          # count an issue reference inside a PR title, such as "Fix #123", and
-          # report a mismatch that is not one.
-          grep -oE '\(#[0-9]+\)' notes_body.md | grep -oE '[0-9]+' | sort -n -u > notes_prs.txt || true
+          # The shared change-template appends " (#$NUMBER)" after the
+          # title. Earlier references belong to the title and must neither
+          # add an issue nor supply a missing PR's number.
+          sed -nE 's/^.*\(#([0-9]+)\)[[:space:]]*$/\1/p' notes_body.md | sort -n -u > notes_prs.txt
 
           if ! diff -u expected_prs.txt notes_prs.txt > prs.diff; then
             echo "::error title=Release notes do not match the commit range::release-drafter rendered a different set of pull requests than the range contains. Expected minus rendered shown below."
@@ -600,7 +667,7 @@ jobs:
 
       - name: Create the release tag
         id: create_tag
-        if: steps.gate.outputs.skip != 'true' && steps.range.outputs.skip != 'true'
+        if: steps.gate.outputs.skip != 'true' && steps.range.outputs.skip != 'true' && steps.range.outputs.repair_tag == ''
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -647,12 +714,19 @@ jobs:
           PREV_TAG: ${{ steps.range.outputs.prev_tag }}
           MODE: ${{ inputs.mode }}
           DEPLOY_SUMMARY: ${{ steps.gate.outputs.deploy_summary }}
+          REPAIR_TAG: ${{ steps.range.outputs.repair_tag }}
           BODY: ${{ steps.notes.outputs.body }}
         run: |
           set -euo pipefail
           export PATH=/usr/bin:/bin
 
           TZ=UTC printf -v DEPLOYED_AT '%(%Y-%m-%dT%H:%M:%SZ)T' -1
+
+          if [ -n "${REPAIR_TAG:-}" ]; then
+            [ "${MODE}" = publish ] || exit 1
+            TAG=${REPAIR_TAG}
+            DEPLOYED_AT=$("${JQ_BIN}" -er '.[0][0].published_at | select(type == "string" and length > 0)' release_versions.json)
+          fi
 
           if [ -n "${PREV_TAG}" ]; then
             COMPARE="https://github.com/${REPO}/compare/${PREV_TAG}...${TAG}"
@@ -693,6 +767,16 @@ jobs:
                 api:      [.[] | select(.labels | index("release/api"))      | {title: .title, pr: .number}]
               }
             }' prs.json > release.json
+
+          if [ -n "${REPAIR_TAG:-}" ]; then
+            # Never overwrite an asset added concurrently.
+            if ! "${GH_BIN}" release upload "${TAG}" release.json; then
+              echo "::error::Failed to upload release.json for ${TAG}."
+              exit 1
+            fi
+            echo "### Repaired release.json for ${TAG}" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
 
           if [ "${MODE}" = "dry-run" ]; then
             {
@@ -775,7 +859,7 @@ jobs:
             echo "- **Tag conflict** — the tag already points at another commit. Release tags are immutable; do not force. This usually means history was rewritten."
             echo "- **Range too large** — raise \`max_commits\` deliberately, or release a smaller range."
             echo
-            echo "Re-run with the explicit SHA once fixed. The workflow is idempotent: an existing tag is reused and an existing release is edited in place."
+            echo "Re-run with the explicit SHA once fixed. In publish mode, a released tip with a missing release.json can be repaired without republishing."
           } > issue_body.md
 
           TZ=UTC printf -v TODAY '%(%Y-%m-%d)T' -1
