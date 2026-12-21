@@ -290,6 +290,32 @@ jobs:
             exit 1
           fi
 
+          # Classify gh diagnostics only. An error response body can contain
+          # arbitrary text, and a successful pending lookup must never retry.
+          transient_lookup_error() {
+            local message=${1,,}
+            if [[ $message =~ http[[:space:]]+([0-9]{3})([^0-9]|$) ]]; then
+              [[ ${BASH_REMATCH[1]} == 429 || ${BASH_REMATCH[1]} == 5?? ]]
+              return
+            fi
+            # Permanent errors can wrap an otherwise retryable diagnostic.
+            case "$message" in
+              *x509*|*certificate*|*"unknown authority"*|*"handshake failure"*|\
+              *"invalid "*|*"configuration error"*|*"failed to load config"*) return 1 ;;
+            esac
+            # Match a transport diagnostic at the end of the error chain.
+            case "${message##*: }" in
+              "handshake timeout") [[ $message == *"tls: handshake timeout" ]] ;;
+              "tls handshake timeout"|"i/o timeout"|"connection timed out"|\
+              "deadline exceeded"|"context deadline exceeded"|"context deadline exceeded (client.timeout exceeded "*")"|\
+              "connection reset"|"connection reset by peer"|"connection refused"|\
+              "connection aborted"|"software caused connection abort"|"network is unreachable"|\
+              "no route to host"|"temporary failure in name resolution"|\
+              "broken pipe"|eof|"unexpected eof") return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
           PENDING=""
           SUMMARY=""
           IFS=',' read -r -a WORKFLOWS <<< "${REQUIRED_WORKFLOWS}"
@@ -297,7 +323,21 @@ jobs:
             WORKFLOW="${RAW// /}"
             [ -n "${WORKFLOW}" ] || continue
 
-            RUNS=$("${GH_BIN}" api "repos/${REPO}/actions/workflows/${WORKFLOW}/runs?branch=${PRODUCTION_BRANCH}&head_sha=${CANDIDATE}&per_page=20")
+            ERROR_FILE=$(mktemp)
+            for ATTEMPT in 1 2 3; do
+              if RUNS=$("${GH_BIN}" api "repos/${REPO}/actions/workflows/${WORKFLOW}/runs?branch=${PRODUCTION_BRANCH}&head_sha=${CANDIDATE}&per_page=20" 2>"${ERROR_FILE}"); then
+                cat "${ERROR_FILE}" >&2
+                break
+              fi
+              ERROR=$(<"${ERROR_FILE}")
+              printf '%s\n' "${ERROR}" >&2
+              if [ "${ATTEMPT}" -eq 3 ] || ! transient_lookup_error "${ERROR}"; then
+                unlink "${ERROR_FILE}"
+                exit 1
+              fi
+              sleep "$((ATTEMPT * 2))"
+            done
+            unlink "${ERROR_FILE}"
 
             # Branch and head_sha alone are not enough: a pull-request run of
             # the same workflow file, from a fork whose head branch is named
